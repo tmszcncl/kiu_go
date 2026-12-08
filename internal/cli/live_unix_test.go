@@ -41,6 +41,7 @@ func TestParseProcessCPUSumsByProcessGroup(t *testing.T) {
 func TestComposeExecService(t *testing.T) {
 	for command, want := range map[string]string{
 		"docker compose exec -T app bin/ci":                      "app",
+		"docker compose exec --interactive=false app bin/ci":     "app",
 		"/usr/local/bin/docker compose exec --no-tty web-1 rake": "web-1",
 		"docker compose exec app rake":                           "app",
 		"docker compose exec --index 2 app rake":                 "",

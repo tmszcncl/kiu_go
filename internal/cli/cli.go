@@ -99,7 +99,7 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer, version strin
 	if os.Getenv("KIU_EXECUTION_CONTEXT") != "" {
 		return usageError(stderr, "nested Kiu execution would deadlock; run the inner command without kiu")
 	}
-	return process.RunNamed(args, stdin, stdout, stderr, name)
+	return process.RunNamed(composeExecArgs(args, stdin), stdin, stdout, stderr, name)
 }
 
 func status(stdout, stderr io.Writer, asJSON bool) int {

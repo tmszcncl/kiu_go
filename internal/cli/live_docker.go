@@ -4,11 +4,15 @@ package cli
 
 import (
 	"context"
+	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/tmszcncl/kiu_go/internal/pool"
@@ -85,6 +89,24 @@ var (
 	dockerContainerID  = regexp.MustCompile(`^[a-f0-9]{12,64}$`)
 )
 
+func composeExecArgs(args []string, stdin io.Reader) []string {
+	if runtime.GOOS != "linux" || len(args) < 5 || filepath.Base(args[0]) != "docker" || args[1] != "compose" || args[2] != "exec" ||
+		!composeServiceName.MatchString(args[3]) {
+		return args
+	}
+	input, ok := stdin.(*os.File)
+	var mode syscall.Termios
+	if !ok || terminalMode(input.Fd(), getTerminalMode, &mode) != nil {
+		return args
+	}
+	// Compose defaults to attaching stdin, but Kiu's worker group cannot
+	// read the controlling terminal. Keep Compose's output TTY.
+	command := make([]string, 0, len(args)+1)
+	command = append(command, args[:3]...)
+	command = append(command, "--interactive=false")
+	return append(command, args[3:]...)
+}
+
 // ps exposes a flattened command line. Recognize only the default Compose
 // invocation and flags that do not affect container selection.
 func composeExecService(command string) string {
@@ -93,7 +115,7 @@ func composeExecService(command string) string {
 		return ""
 	}
 	args = args[3:]
-	for len(args) > 0 && (args[0] == "-T" || args[0] == "--no-tty") {
+	for len(args) > 0 && (args[0] == "-T" || args[0] == "--no-tty" || args[0] == "--interactive=false") {
 		args = args[1:]
 	}
 	if len(args) < 2 || !composeServiceName.MatchString(args[0]) {

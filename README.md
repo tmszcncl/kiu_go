@@ -237,12 +237,13 @@ service if used; Kiu does not provision those dependencies.
 ### Ruby in Docker Compose
 
 Run Kiu on the host. `app` is an example service name; replace it with the service
-and command your project uses. `-T` disables pseudo-TTY allocation for automation.
-Keep `-T` in automated invocations: Kiu does not provide terminal job control.
+and command your project uses. On Linux, for `docker compose exec SERVICE COMMAND`
+launched from a terminal, Kiu disables Compose's interactive input while preserving
+its output TTY. In automation without a terminal, `-T` disables pseudo-TTY allocation.
 
 | Task | Example command |
 | --- | --- |
-| Project CI script | `kiu docker compose exec -T app bin/ci` |
+| Project CI script from a terminal | `kiu docker compose exec app bin/ci` |
 | Rails / Minitest suite | `kiu docker compose exec -T app bin/rails test` |
 | Rails / Minitest file | `kiu docker compose exec -T app bin/rails test test/models/user_test.rb` |
 | Rails system tests | `kiu docker compose exec -T app bin/rails test:system` |
