@@ -146,8 +146,9 @@ The human-readable view uses one `ID STATUS NAME` table, with running
 jobs before waiting jobs and no empty table when idle. The status includes elapsed time: running
 time for active jobs and waiting time for queued jobs. Directories, submission/start
 times and process IDs remain available in JSON; its schema is documented in [behavior](docs/behavior.md#status-json-schema-version-1).
-The waiting count includes the invocation printing that wait message. Submission-time display
-order does not promise FIFO, a queue position or an estimated start time.
+The waiting count includes the invocation printing that wait message. Waiting jobs
+are shown in the current admission order, which can change when a project joins
+the queue.
 An older binary or a brief admission transition may occupy the slot without
 usable job details; Kiu reports that rather than inventing a name or start time.
 
@@ -564,4 +565,6 @@ job metadata. Per-job records and ownership locks describe waiting supervisors.
 Metadata includes the name, executable basename, directory, process IDs and
 timestamps. Command arguments and environment are not persisted. Completed
 records are removed; abandoned ownership records are pruned under coordination.
-Admission order is best-effort, without a FIFO guarantee.
+Kiu rotates between queued projects and runs each project’s jobs in submission
+order. The nearest Git checkout root identifies the project. Outside Git, the
+working directory identifies it.

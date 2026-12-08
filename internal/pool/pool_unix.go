@@ -42,6 +42,7 @@ func Acquire(ctx context.Context, directory string, waiting func()) (func(), err
 type Lease struct {
 	file      *os.File
 	directory string
+	rotation  []string
 }
 
 type reservation struct {
@@ -102,7 +103,12 @@ func (l *Lease) reserve(pgid int, registration *Registration) error {
 	if err := validateReservation(record); err != nil {
 		return err
 	}
-	// The reservation is committed first. If updating the display record fails,
+	if registration != nil && len(l.rotation) != 0 {
+		if err := atomicJSON(l.directory, filepath.Join(l.directory, "rotation.json"), l.rotation); err != nil {
+			return err
+		}
+	}
+	// If updating the display record fails after publishing the reservation,
 	// the gated worker still cannot start, and capacity remains fail-closed.
 	if err := atomicJSON(l.directory, filepath.Join(l.directory, "active.json"), record); err != nil {
 		return err
@@ -161,6 +167,14 @@ func reservationAlive(directory string) (bool, error) {
 }
 
 func AcquireLease(ctx context.Context, directory string, waiting func()) (*Lease, error) {
+	return acquireLease(ctx, directory, "", waiting)
+}
+
+func (r *Registration) AcquireLease(ctx context.Context, waiting func()) (*Lease, error) {
+	return acquireLease(ctx, r.directory, r.Task.ID, waiting)
+}
+
+func acquireLease(ctx context.Context, directory, taskID string, waiting func()) (*Lease, error) {
 	if err := prepareDirectory(directory); err != nil {
 		return nil, err
 	}
@@ -183,13 +197,23 @@ func AcquireLease(ctx context.Context, directory string, waiting func()) (*Lease
 				return nil, checkErr
 			}
 			alive, checkErr := reservationAlive(directory)
+			var rotation []string
+			if checkErr != nil {
+				checkErr = fmt.Errorf("check %s: %w", filepath.Join(directory, "active.json"), checkErr)
+			} else if !alive && taskID != "" {
+				rotation, checkErr = admitTask(directory, taskID)
+			}
 			stateLock.Close()
 			if checkErr != nil {
 				file.Close()
-				return nil, fmt.Errorf("check %s: %w", filepath.Join(directory, "active.json"), checkErr)
+				return nil, checkErr
 			}
-			if !alive {
-				return &Lease{file: file, directory: directory}, nil
+			if !alive && (taskID == "" || len(rotation) != 0) {
+				if err := ctx.Err(); err != nil {
+					file.Close()
+					return nil, err
+				}
+				return &Lease{file: file, directory: directory, rotation: rotation}, nil
 			}
 			if err := syscall.Flock(int(file.Fd()), syscall.LOCK_UN); err != nil {
 				file.Close()

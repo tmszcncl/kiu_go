@@ -195,7 +195,7 @@ func supervise(args []string, control *os.File, name string) (code int) {
 	reporter.name = pool.DisplayText(registration.Task.Name)
 	reporter.report("working", "Starting")
 	waited := false
-	lease, err := pool.AcquireLease(ctx, directory, func() {
+	lease, err := registration.AcquireLease(ctx, func() {
 		waited = true
 		fmt.Fprintf(os.Stderr, "kiu: waiting for a slot — %s\n", reporter.name)
 		snapshot, err := pool.ReadStatus(ctx, directory)

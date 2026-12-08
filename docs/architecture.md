@@ -34,7 +34,10 @@ Metadata and lock transitions are serialized by the same flock. Metadata alone
 does not establish ownership; a reservation supplements the lock after a crash.
 Lock files are never deleted. State directories must be private and owned by the
 current user. Lock files must be private regular files; symlinks are rejected.
-Only local filesystems are in scope. No ordering guarantee follows from flock.
+Only local filesystems are in scope. A registered supervisor checks its eligibility
+under the metadata lock after obtaining the slot lock. If another project or task
+is due first, it releases the slot and retries. The supervisor persists the project
+rotation when publishing the worker reservation.
 
 ## Failure windows
 

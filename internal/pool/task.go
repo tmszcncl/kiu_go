@@ -9,7 +9,7 @@ import (
 )
 
 // Task deliberately excludes argv and environment values. IDs and timestamps
-// describe a snapshot; they do not imply FIFO admission or process ownership.
+// describe a snapshot; they do not establish process ownership.
 type Task struct {
 	DetailsAvailable bool       `json:"details_available"`
 	SchemaVersion    int        `json:"schema_version"`
@@ -18,6 +18,7 @@ type Task struct {
 	Name             string     `json:"name"`
 	Executable       string     `json:"executable"`
 	Cwd              string     `json:"cwd"`
+	Project          string     `json:"project,omitempty"`
 	ClientPID        int        `json:"client_pid"`
 	SupervisorPID    int        `json:"supervisor_pid"`
 	ChildPID         int        `json:"child_pid,omitempty"`

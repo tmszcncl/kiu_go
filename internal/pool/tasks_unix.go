@@ -118,6 +118,7 @@ func Register(ctx context.Context, directory, name, executable, cwd string, clie
 	if err := ValidateName(name); err != nil {
 		return nil, err
 	}
+	project := projectDirectory(cwd)
 	lock, err := lockState(ctx, directory)
 	if err != nil {
 		return nil, err
@@ -144,7 +145,7 @@ func Register(ctx context.Context, directory, name, executable, cwd string, clie
 		return nil, err
 	}
 	r := &Registration{directory: directory, owner: owner, Task: Task{
-		SchemaVersion: 1, DetailsAvailable: true, ID: id, State: "waiting", Name: name, Executable: filepath.Base(executable), Cwd: cwd,
+		SchemaVersion: 1, DetailsAvailable: true, ID: id, State: "waiting", Name: name, Executable: filepath.Base(executable), Cwd: cwd, Project: project,
 		ClientPID: clientPID, SupervisorPID: os.Getpid(), SubmittedAt: time.Now().UTC(),
 	}}
 	if err := atomicJSON(tasksDir, filepath.Join(tasksDir, id+".json"), r.Task); err != nil {
@@ -249,7 +250,7 @@ func validateTask(task Task) error {
 }
 
 // ReadStatus takes one coordinated snapshot. Work may finish immediately after
-// it returns. Display order is submission time, not a promise of FIFO admission.
+// it returns. Waiting tasks are listed in their current admission order.
 func ReadStatus(ctx context.Context, directory string) (Snapshot, error) {
 	result := Snapshot{SchemaVersion: 1, Capacity: 1, Running: []Task{}, Waiting: []Task{}}
 	var err error
@@ -290,60 +291,20 @@ func ReadStatus(ctx context.Context, directory string) (Snapshot, error) {
 			}
 		}
 	}
-	tasksDir := filepath.Join(directory, "tasks")
-	if err := prepareDirectory(tasksDir); err != nil {
+	activeID := ""
+	if len(result.Running) != 0 {
+		activeID = result.Running[0].ID
+	}
+	waiting, err := readWaiting(directory, activeID)
+	if err != nil {
 		return result, err
 	}
-	if err := pruneAbandoned(tasksDir); err != nil {
+	queue, err := readProjectQueue(directory, waiting)
+	if err != nil {
 		return result, err
 	}
-	entries, err := os.ReadDir(tasksDir)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return result, err
-	}
-	for _, entry := range entries {
-		if !strings.HasSuffix(entry.Name(), ".json") {
-			continue
-		}
-		id := strings.TrimSuffix(entry.Name(), ".json")
-		if !validID(id) {
-			continue // Do not interpret unrelated files as job records.
-		}
-		// The reservation is authoritative if its second display-file write
-		// failed. Do not count the same ID as both running and waiting.
-		if len(result.Running) != 0 && result.Running[0].ID == id {
-			continue
-		}
-		var task Task
-		if err := readJSON(filepath.Join(tasksDir, entry.Name()), &task); err != nil {
-			return result, err
-		}
-		if task.ID != id {
-			return result, errors.New("task ID does not match filename")
-		}
-		if err := validateTask(task); err != nil {
-			return result, err
-		}
-		owner, err := openPrivateFile(filepath.Join(tasksDir, id+".lock"), syscall.O_RDWR)
-		if err != nil {
-			return result, err
-		}
-		err = syscall.Flock(int(owner.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-		if err == nil {
-			// No supervisor owns this record. The active reservation, if live,
-			// already supplies running metadata independently of this file.
-			os.Remove(filepath.Join(tasksDir, id+".json"))
-			os.Remove(filepath.Join(tasksDir, id+".lock"))
-			owner.Close()
-			continue
-		}
-		owner.Close()
-		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
-			return result, err
-		}
-		if task.State == "waiting" {
-			result.Waiting = append(result.Waiting, task)
-		}
+	for len(queue.projects) != 0 {
+		result.Waiting = append(result.Waiting, queue.next())
 	}
 	// A pre-metadata Kiu can own the lock without an active reservation yet.
 	result.SlotOccupied = len(result.Running) != 0
@@ -360,14 +321,75 @@ func ReadStatus(ctx context.Context, directory string) (Snapshot, error) {
 			return result, err
 		}
 	}
-	sort.Slice(result.Waiting, func(i, j int) bool {
-		if result.Waiting[i].SubmittedAt.Equal(result.Waiting[j].SubmittedAt) {
-			return result.Waiting[i].ID < result.Waiting[j].ID
-		}
-		return result.Waiting[i].SubmittedAt.Before(result.Waiting[j].SubmittedAt)
-	})
 	result.RunningCount, result.WaitingCount = len(result.Running), len(result.Waiting)
 	return result, nil
+}
+
+// readWaiting requires state.lock.
+func readWaiting(directory, activeID string) ([]Task, error) {
+	var waiting []Task
+	tasksDir := filepath.Join(directory, "tasks")
+	if err := prepareDirectory(tasksDir); err != nil {
+		return nil, err
+	}
+	if err := pruneAbandoned(tasksDir); err != nil {
+		return nil, err
+	}
+	entries, err := os.ReadDir(tasksDir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	for _, entry := range entries {
+		if !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		id := strings.TrimSuffix(entry.Name(), ".json")
+		if !validID(id) {
+			continue // Do not interpret unrelated files as job records.
+		}
+		// The reservation is authoritative if its second display-file write
+		// failed. Do not count the same ID as both running and waiting.
+		if activeID == id {
+			continue
+		}
+		var task Task
+		if err := readJSON(filepath.Join(tasksDir, entry.Name()), &task); err != nil {
+			return nil, err
+		}
+		if task.ID != id {
+			return nil, errors.New("task ID does not match filename")
+		}
+		if err := validateTask(task); err != nil {
+			return nil, err
+		}
+		owner, err := openPrivateFile(filepath.Join(tasksDir, id+".lock"), syscall.O_RDWR)
+		if err != nil {
+			return nil, err
+		}
+		err = syscall.Flock(int(owner.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			// No supervisor owns this record. The active reservation, if live,
+			// already supplies running metadata independently of this file.
+			os.Remove(filepath.Join(tasksDir, id+".json"))
+			os.Remove(filepath.Join(tasksDir, id+".lock"))
+			owner.Close()
+			continue
+		}
+		owner.Close()
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
+			return nil, err
+		}
+		if task.State == "waiting" {
+			waiting = append(waiting, task)
+		}
+	}
+	sort.Slice(waiting, func(i, j int) bool {
+		if waiting[i].SubmittedAt.Equal(waiting[j].SubmittedAt) {
+			return waiting[i].ID < waiting[j].ID
+		}
+		return waiting[i].SubmittedAt.Before(waiting[j].SubmittedAt)
+	})
+	return waiting, nil
 }
 
 // All writers hold state.lock, so temporary files seen after acquiring it have

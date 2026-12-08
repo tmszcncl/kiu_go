@@ -20,6 +20,18 @@ are ignored in the worker and inherited by descendants. SIGTTOU is also ignored
 in the supervisor, so writes proceed even with `stty tostop`. Suspend/resume is
 not supported.
 
+## Queue order
+
+Kiu gives each queued project one turn before rotating to the next project.
+Jobs within a project start in submission order. A newly queued project joins
+behind projects already due a turn and ahead of the most recently served project.
+A running job keeps its slot until it finishes. If only one project has waiting
+jobs, it can use every turn.
+
+Kiu groups jobs by the nearest Git checkout root, including worktrees, and uses
+the working directory outside Git. Separate checkouts have separate turns.
+Older Kiu binaries can bypass rotation until all submitting binaries are upgraded.
+
 ## Cancellation
 
 SIGINT, SIGTERM, SIGHUP and SIGQUIT received by the client are forwarded through a
@@ -123,7 +135,8 @@ Top-level fields:
 
 A known task has `details_available: true`, `schema_version`, a full random `id`, `state` (`running` or `waiting`),
 `name`, `executable` (basename only), `cwd`, `client_pid`, `supervisor_pid` and
-`submitted_at` (UTC RFC3339 timestamp). Running tasks also have `child_pid`,
+`submitted_at` (UTC RFC3339 timestamp). New records include `project`, the absolute
+directory used for queue rotation. Running tasks also have `child_pid`,
 `pgid` and `started_at`. IDs are not PIDs; the text view abbreviates IDs for display.
 Labels are printable UTF-8, up to 512 bytes. The default label is the project
 working directory basename plus executable basename. Full argv and environment
@@ -140,8 +153,8 @@ registered job remains waiting until its process group is reserved. Do not infer
 an execution start or manufacture another running task from that field alone.
 
 The snapshot is coordinated against registration, reservation publication and
-normal cleanup. Processes can die immediately afterward. Lists are ordered by
-submission time for display only, without FIFO or priority guarantees. A waiter's
+normal cleanup. Processes can die immediately afterward. Waiting jobs are shown in the
+current admission order. A waiter's
 initial stderr/Herdr explanation is one snapshot and is not continuously redrawn;
 use status again when fresh details matter. The waiting count includes that waiter.
 Status has a bounded five-second coordination-lock wait; failure returns status 1.
