@@ -145,10 +145,12 @@ kiu: starting — Calculyo — system tests (waited 1m8s)
 
 The initial wait message is a snapshot. Run `kiu` with no arguments in a terminal
 to open a full-screen queue view that refreshes once a second. Recent results
-appear below the queue, newest first. The number visible depends on the terminal
-height and the space used by the queue. Use the arrow keys or `j` / `k` to
-scroll through the last 100 results. Press `q` or `Ctrl+C` to close the view.
-Jobs keep running when you close it.
+appear below the queue, newest first, showing local finish time, outcome,
+duration, and name, with a blank line between different days. Outcomes are
+color-coded in the live view unless `NO_COLOR` is set. The number visible
+depends on the terminal height and the space used by the queue. Use the arrow
+keys or `j` / `k` to scroll through the last 100 results. Press `q` or `Ctrl+C`
+to close the view. Jobs keep running when you close it.
 
 On a host with 32 available logical CPUs and the default 75% budget, the
 queue summary can look like this:

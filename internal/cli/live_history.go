@@ -4,11 +4,18 @@ package cli
 
 import (
 	"fmt"
+	"os"
 	"strings"
-	"text/tabwriter"
 	"time"
 
 	"github.com/tmszcncl/kiu_go/internal/pool"
+)
+
+const (
+	ansiReset = "\x1b[0m"
+	ansiDim   = "\x1b[2m"
+	ansiRed   = "\x1b[31m"
+	ansiGreen = "\x1b[32m"
 )
 
 func formatLiveStatus(snapshot pool.Snapshot, cpu map[int]float64, results []pool.Result, historyErr error, height, offset int) (string, int) {
@@ -68,12 +75,43 @@ func formatLiveStatus(snapshot pool.Snapshot, cpu map[int]float64, results []poo
 		rows -= 2
 	}
 	pageSize := max(0, rows-historyHeaderRows(columns))
-	offset = min(max(0, offset), max(0, len(results)-pageSize))
+	offset = min(max(0, offset), maxHistoryOffset(results, pageSize))
 	if pageSize == 0 {
 		offset = 0
 	}
-	frame.WriteString(formatHistory(results, offset, rows, columns))
+	frame.WriteString(formatHistory(results, offset, rows, columns, liveColorEnabled()))
 	return frame.String(), offset
+}
+
+func maxHistoryOffset(results []pool.Result, pageSize int) int {
+	if pageSize <= 0 || len(results) == 0 {
+		return 0
+	}
+	used := 0
+	start := len(results) - 1
+	for i := len(results) - 1; i >= 0; i-- {
+		needed := 1
+		if i < len(results)-1 && historyDay(results[i]) != historyDay(results[i+1]) {
+			needed++
+		}
+		if used+needed > pageSize {
+			break
+		}
+		used += needed
+		start = i
+	}
+	return start
+}
+
+func historyDay(result pool.Result) string {
+	if result.FinishedAt.IsZero() {
+		return ""
+	}
+	return result.FinishedAt.Local().Format("2006-01-02")
+}
+
+func liveColorEnabled() bool {
+	return os.Getenv("NO_COLOR") == ""
 }
 
 func historyHeaderRows(columns bool) int {
@@ -83,9 +121,22 @@ func historyHeaderRows(columns bool) int {
 	return 1
 }
 
-func formatHistory(results []pool.Result, offset, rows int, columns bool) string {
+func formatHistory(results []pool.Result, offset, rows int, columns, color bool) string {
 	var output strings.Builder
-	end := min(len(results), offset+rows-historyHeaderRows(columns))
+	budget := rows - historyHeaderRows(columns)
+	end := offset
+	used := 0
+	for i := offset; i < len(results); i++ {
+		needed := 1
+		if i > offset && historyDay(results[i]) != historyDay(results[i-1]) {
+			needed++
+		}
+		if used+needed > budget {
+			break
+		}
+		used += needed
+		end = i + 1
+	}
 	switch {
 	case len(results) == 0:
 		return ""
@@ -97,37 +148,90 @@ func formatHistory(results []pool.Result, offset, rows int, columns bool) string
 		} else {
 			fmt.Fprintf(&output, "History — %d–%d of %d  ·  ↑/↓ or j/k\n", offset+1, end, len(results))
 		}
-		table := tabwriter.NewWriter(&output, 0, 4, 2, ' ', 0)
+		type historyRow struct {
+			day, finished, outcome, colorCode, duration, name string
+		}
+		visible := make([]historyRow, 0, end-offset)
+		finishedWidth, outcomeWidth, durationWidth := 0, 0, 0
 		if columns {
-			fmt.Fprintln(table, "RESULT\tDURATION\tNAME")
+			finishedWidth = len("FINISHED")
+			outcomeWidth = len("RESULT")
+			durationWidth = len("DURATION")
 		}
 		for _, result := range results[offset:end] {
-			outcome, duration := resultDetails(result)
-			fmt.Fprintf(table, "%s\t%s\t%s\n", outcome, duration, pool.DisplayText(result.Name))
+			finished := formatFinishedAt(result.FinishedAt)
+			outcome, colorCode, duration := resultDetails(result)
+			row := historyRow{
+				day:       historyDay(result),
+				finished:  finished,
+				outcome:   outcome,
+				colorCode: colorCode,
+				duration:  duration,
+				name:      pool.DisplayText(result.Name),
+			}
+			visible = append(visible, row)
+			finishedWidth = max(finishedWidth, len(row.finished))
+			outcomeWidth = max(outcomeWidth, len(row.outcome))
+			durationWidth = max(durationWidth, len(row.duration))
 		}
-		table.Flush()
+		if columns {
+			fmt.Fprintf(&output, "%-*s  %-*s  %-*s  %s\n",
+				finishedWidth, "FINISHED",
+				outcomeWidth, "RESULT",
+				durationWidth, "DURATION",
+				"NAME",
+			)
+		}
+		for i, row := range visible {
+			if i > 0 && row.day != visible[i-1].day {
+				output.WriteByte('\n')
+			}
+			outcomeText := row.outcome
+			if color && row.colorCode != "" {
+				outcomeText = row.colorCode + row.outcome + ansiReset
+			}
+			outcomePad := strings.Repeat(" ", outcomeWidth-len(row.outcome))
+			fmt.Fprintf(&output, "%-*s  %s%s  %-*s  %s\n",
+				finishedWidth, row.finished,
+				outcomeText, outcomePad,
+				durationWidth, row.duration,
+				row.name,
+			)
+		}
 	}
 	return output.String()
 }
 
-func resultDetails(result pool.Result) (outcome, duration string) {
+func formatFinishedAt(t time.Time) string {
+	if t.IsZero() {
+		return "-"
+	}
+	return t.Local().Format("2006-01-02 15:04")
+}
+
+func resultDetails(result pool.Result) (outcome, colorCode, duration string) {
 	switch result.Outcome {
 	case pool.OutcomeExited:
 		if result.ExitCode == 0 {
 			outcome = "passed"
+			colorCode = ansiGreen
 		} else {
 			outcome = fmt.Sprintf("failed (exit %d)", result.ExitCode)
+			colorCode = ansiRed
 		}
 	case pool.OutcomeCancelled:
 		outcome = "cancelled"
+		colorCode = ansiDim
 	case pool.OutcomeSignalled:
 		outcome = fmt.Sprintf("terminated (exit %d)", result.ExitCode)
+		colorCode = ansiRed
 	default:
 		outcome = fmt.Sprintf("Kiu error (exit %d)", result.ExitCode)
+		colorCode = ansiRed
 	}
 	duration = "not started"
 	if result.StartedAt != nil {
 		duration = max(0, result.FinishedAt.Sub(*result.StartedAt)).Round(time.Second).String()
 	}
-	return outcome, duration
+	return outcome, colorCode, duration
 }

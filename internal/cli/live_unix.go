@@ -57,7 +57,7 @@ func statusWithHistory(stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "kiu: history:", err)
 		return 1
 	}
-	_, err = io.WriteString(stdout, formatHistory(results, 0, len(results)+2, true))
+	_, err = io.WriteString(stdout, formatHistory(results, 0, len(results)*2+2, true, false))
 	if err != nil {
 		fmt.Fprintln(stderr, "kiu: write history:", err)
 		return 1

@@ -96,6 +96,7 @@ func TestLiveFrameReplacesPreviousScreen(t *testing.T) {
 }
 
 func TestLiveHistoryFitsAndScrolls(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
 	results := []pool.Result{
 		{Name: "Newest", Outcome: pool.OutcomeExited},
 		{Name: "Middle", Outcome: pool.OutcomeExited, ExitCode: 42},
@@ -107,7 +108,7 @@ func TestLiveHistoryFitsAndScrolls(t *testing.T) {
 		wantRange, visible, hidden string
 	}{
 		{4, 0, 0, "1–1 of 3", "Newest", "Oldest"},
-		{4, 10, 2, "3–3 of 3", "cancelled  not started  Oldest", "Newest"},
+		{4, 10, 2, "3–3 of 3", "-  cancelled  not started  Oldest", "Newest"},
 		{5, 1, 1, "2–3 of 3", "failed (exit 42)", "Newest"},
 		{8, 2, 0, "History\n", "Newest", ""},
 	} {
@@ -178,25 +179,73 @@ func TestLiveStatusPreservesQueueLayoutAndHidesEmptySections(t *testing.T) {
 }
 
 func TestLiveHistoryHasSeparateAlignedTable(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	finished := time.Date(2026, 12, 13, 12, 34, 0, 0, time.Local)
 	snapshot := pool.Snapshot{Host: "local", Capacity: 1, RunningCount: 1,
 		Running: []pool.Task{{Name: "Active build"}}}
 	results := []pool.Result{
-		{Name: "Passed build", Outcome: pool.OutcomeExited},
-		{Name: "Failed build", Outcome: pool.OutcomeExited, ExitCode: 42},
+		{Name: "Passed build", Outcome: pool.OutcomeExited, FinishedAt: finished},
+		{Name: "Failed build", Outcome: pool.OutcomeExited, ExitCode: 42, FinishedAt: finished},
+		{Name: "Cancelled build", Outcome: pool.OutcomeCancelled, FinishedAt: finished},
 	}
 	frame, _ := formatLiveStatus(snapshot, nil, results, nil, 24, 0)
-	if !strings.Contains(frame, "Active build\n\n\nHistory\nRESULT") {
+	if !strings.Contains(frame, "Active build\n\n\nHistory\nFINISHED") {
 		t.Fatalf("history should be visually separated:\n%s", frame)
+	}
+	for _, want := range []string{
+		"2026-12-13 12:34",
+		ansiGreen + "passed" + ansiReset,
+		ansiRed + "failed (exit 42)" + ansiReset,
+		ansiDim + "cancelled" + ansiReset,
+	} {
+		if !strings.Contains(frame, want) {
+			t.Errorf("missing %q in frame:\n%s", want, frame)
+		}
 	}
 	var starts []int
 	for _, line := range strings.Split(frame, "\n") {
-		for _, name := range []string{"Passed build", "Failed build"} {
-			if column := strings.Index(line, name); column >= 0 {
+		plain := stripANSI(line)
+		for _, name := range []string{"Passed build", "Failed build", "Cancelled build"} {
+			if column := strings.Index(plain, name); column >= 0 {
 				starts = append(starts, column)
 			}
 		}
 	}
-	if len(starts) != 2 || starts[0] != starts[1] {
-		t.Fatalf("history names should align:\n%s", frame)
+	if len(starts) != 3 || starts[0] != starts[1] || starts[1] != starts[2] {
+		t.Fatalf("history names should align (got %v):\n%s", starts, frame)
+	}
+}
+
+func stripANSI(s string) string {
+	for _, code := range []string{ansiReset, ansiDim, ansiRed, ansiGreen} {
+		s = strings.ReplaceAll(s, code, "")
+	}
+	return s
+}
+
+func TestLiveHistorySeparatesDaysAndRespectsHeight(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	day2 := time.Date(2026, 12, 13, 12, 0, 0, 0, time.Local)
+	day1 := time.Date(2026, 12, 12, 18, 30, 0, 0, time.Local)
+	results := []pool.Result{
+		{Name: "Today A", Outcome: pool.OutcomeExited, FinishedAt: day2},
+		{Name: "Today B", Outcome: pool.OutcomeExited, FinishedAt: day2.Add(-time.Hour)},
+		{Name: "Yesterday A", Outcome: pool.OutcomeExited, FinishedAt: day1},
+	}
+	snapshot := pool.Snapshot{Host: "local", Capacity: 1}
+
+	frame, _ := formatLiveStatus(snapshot, nil, results, nil, 24, 0)
+	if !strings.Contains(frame, "Today A\n2026-12-13 11:00") {
+		t.Fatalf("same-day entries should not have a blank line between them:\n%s", frame)
+	}
+	if !strings.Contains(frame, "Today B\n\n2026-12-12 18:30") {
+		t.Fatalf("different-day entries should have a blank line between them:\n%s", frame)
+	}
+
+	// Height 6: 1 controls + 1 header ("Kiu — local") + 1 history header + 3 content lines.
+	// Today A (1) + Today B (2) + blank line (3) leaves no room for Yesterday A (4).
+	frame, offset := formatLiveStatus(snapshot, nil, results, nil, 6, 0)
+	if offset != 0 || strings.Count(frame, "\n") >= 6 || !strings.Contains(frame, "1–2 of 3") || strings.Contains(frame, "Yesterday A") {
+		t.Fatalf("day separator should count toward height budget (offset=%d):\n%s", offset, frame)
 	}
 }
