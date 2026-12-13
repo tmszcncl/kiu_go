@@ -11,20 +11,21 @@ import (
 // Task deliberately excludes argv and environment values. IDs and timestamps
 // describe a snapshot; they do not establish process ownership.
 type Task struct {
-	DetailsAvailable bool       `json:"details_available"`
-	SchemaVersion    int        `json:"schema_version"`
-	ID               string     `json:"id"`
-	State            string     `json:"state"`
-	Name             string     `json:"name"`
-	Executable       string     `json:"executable"`
-	Cwd              string     `json:"cwd"`
-	Project          string     `json:"project,omitempty"`
-	ClientPID        int        `json:"client_pid"`
-	SupervisorPID    int        `json:"supervisor_pid"`
-	ChildPID         int        `json:"child_pid,omitempty"`
-	PGID             int        `json:"pgid,omitempty"`
-	SubmittedAt      time.Time  `json:"submitted_at"`
-	StartedAt        *time.Time `json:"started_at,omitempty"`
+	DetailsAvailable  bool       `json:"details_available"`
+	SchemaVersion     int        `json:"schema_version"`
+	ID                string     `json:"id"`
+	State             string     `json:"state"`
+	Name              string     `json:"name"`
+	Executable        string     `json:"executable"`
+	Cwd               string     `json:"cwd"`
+	Project           string     `json:"project,omitempty"`
+	AdaptiveScheduler bool       `json:"adaptive_scheduler,omitempty"`
+	ClientPID         int        `json:"client_pid"`
+	SupervisorPID     int        `json:"supervisor_pid"`
+	ChildPID          int        `json:"child_pid,omitempty"`
+	PGID              int        `json:"pgid,omitempty"`
+	SubmittedAt       time.Time  `json:"submitted_at"`
+	StartedAt         *time.Time `json:"started_at,omitempty"`
 }
 
 type Outcome string
@@ -48,14 +49,17 @@ type Result struct {
 }
 
 type Snapshot struct {
-	SchemaVersion int    `json:"schema_version"`
-	Host          string `json:"host"`
-	Capacity      int    `json:"capacity"`
-	SlotOccupied  bool   `json:"slot_occupied"`
-	RunningCount  int    `json:"running_count"`
-	WaitingCount  int    `json:"waiting_count"`
-	Running       []Task `json:"running"`
-	Waiting       []Task `json:"waiting"`
+	SchemaVersion int      `json:"schema_version"`
+	Host          string   `json:"host"`
+	Capacity      int      `json:"capacity"`
+	Adaptive      bool     `json:"adaptive,omitempty"`
+	HostCPU       *float64 `json:"host_cpu,omitempty"`
+	CPULimit      int      `json:"cpu_limit_percent,omitempty"`
+	SlotOccupied  bool     `json:"slot_occupied"`
+	RunningCount  int      `json:"running_count"`
+	WaitingCount  int      `json:"waiting_count"`
+	Running       []Task   `json:"running"`
+	Waiting       []Task   `json:"waiting"`
 }
 
 func ValidateName(name string) error {

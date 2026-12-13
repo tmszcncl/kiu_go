@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -229,7 +230,11 @@ func TestEmptyStatusJSON(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
 		t.Fatal(err)
 	}
-	if result.SchemaVersion != 1 || result.Capacity != 1 || result.Running == nil || result.Waiting == nil || len(result.Running)+len(result.Waiting) != 0 {
+	capacity := 1
+	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
+		capacity = 2
+	}
+	if result.SchemaVersion != 1 || result.Capacity != capacity || result.Running == nil || result.Waiting == nil || len(result.Running)+len(result.Waiting) != 0 {
 		t.Fatalf("invalid empty snapshot: %s", &stdout)
 	}
 	if stderr.Len() != 0 {

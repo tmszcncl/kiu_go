@@ -1,8 +1,8 @@
 # Execution and failure behavior
 
-Kiu currently supplies one shared slot without configuration, optional `--name`
-labels and human/JSON status. Configurable capacity, wait timeouts and no-wait mode
-are not implemented yet.
+Kiu supports a shared CPU budget on Linux and macOS, adaptive second-slot admission,
+`--name` labels and human/JSON status. Wait timeouts and no-wait mode are not
+implemented yet.
 
 ## Supported commands
 
@@ -28,9 +28,34 @@ behind projects already due a turn and ahead of the most recently served project
 A running job keeps its slot until it finishes. If only one project has waiting
 jobs, it can use every turn.
 
-Kiu groups jobs by the nearest Git checkout root, including worktrees, and uses
-the working directory outside Git. Separate checkouts have separate turns.
-Older Kiu binaries can bypass rotation until all submitting binaries are upgraded.
+Kiu groups jobs by the nearest Git checkout, including its linked worktrees, and
+uses the working directory outside Git. Independent clones have separate turns.
+
+On Linux, the second slot admits another project when the queue uses less than
+95% of its shared budget over a fresh 30-second window. The queue's budget is
+75% of effective CPU capacity by default. Both jobs remain capped together if
+demand later increases. The command fails before launch if Kiu cannot verify
+its scope and quota through the systemd user manager and cgroup v2.
+
+On macOS, the second slot opens when recent host CPU usage is below 95% of
+the configured budget. Kiu uses total host CPU as a conservative upper bound
+for the running job. Mach CPU counters require a native cgo build. A helper
+uses synchronized 200 ms cycles to briefly pause and resume each job group.
+The budget sets the fraction of each cycle jobs are allowed to run, so timings
+are approximate and even low-CPU jobs can pause. Kiu resumes a paused group
+for cancellation and cleanup. After a supervisor crash, its helper continues
+to throttle the surviving group until it exits.
+
+In both cases the running job must be at least 10 seconds old.
+Starting and running jobs reserve their projects until the process group exits.
+Kiu skips the active project when choosing the next eligible job, preserving
+submission order within each project. Missing or stale measurements leave the
+extra slot empty. Changes to load affect new admissions. Active jobs continue
+normally. Waiters share a sampled window.
+
+Older Kiu binaries do not know about the second slot. Let their jobs drain and
+update all submitters before enabling it. An older queued registration blocks
+parallel admission while it waits.
 
 ## Cancellation
 
@@ -128,7 +153,10 @@ Top-level fields:
 | --- | --- |
 | `schema_version` | Integer `1`. |
 | `host` | Local hostname. |
-| `capacity` | Integer `1` in this version. |
+| `capacity` | Maximum configured slot count, or 2 until an occupied second slot drains. |
+| `adaptive` | Present and true when the adaptive slot is enabled. |
+| `host_cpu` | Recent measured host CPU utilization in percent, when available. |
+| `cpu_limit_percent` | Queue CPU budget as a percentage of effective capacity, present while a limited job runs. |
 | `slot_occupied` | A live group reservation or an owned slot lock was observed. |
 | `running_count`, `waiting_count` | Lengths of the corresponding arrays. |
 | `running`, `waiting` | Task arrays; empty arrays are `[]`, never `null`. |

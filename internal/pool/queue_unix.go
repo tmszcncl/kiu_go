@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 func projectDirectory(cwd string) string {
@@ -20,6 +21,45 @@ func projectDirectory(cwd string) string {
 			return cwd
 		}
 	}
+}
+
+// A linked Git worktree shares its project with the main checkout.
+func taskProject(task Task) string {
+	if task.AdaptiveScheduler && task.Project != "" {
+		return task.Project
+	}
+	cwd := task.Cwd
+	if physical, err := filepath.EvalSymlinks(cwd); err == nil {
+		cwd = physical
+	}
+	root := projectDirectory(cwd)
+	gitDir := filepath.Join(root, ".git")
+	if dotGit, err := os.ReadFile(gitDir); err == nil && strings.HasPrefix(string(dotGit), "gitdir: ") {
+		gitDir = strings.TrimSpace(strings.TrimPrefix(string(dotGit), "gitdir: "))
+		if !filepath.IsAbs(gitDir) {
+			gitDir = filepath.Join(root, gitDir)
+		}
+	}
+	commonDir := gitDir
+	if data, err := os.ReadFile(filepath.Join(gitDir, "commondir")); err == nil {
+		if common := strings.TrimSpace(string(data)); common != "" {
+			commonDir = common
+			if !filepath.IsAbs(commonDir) {
+				commonDir = filepath.Join(gitDir, commonDir)
+			}
+		}
+	}
+	commonDir, err := filepath.EvalSymlinks(commonDir)
+	if err != nil {
+		return root
+	}
+	if info, err := os.Stat(commonDir); err != nil || !info.IsDir() {
+		return root
+	}
+	if filepath.Base(commonDir) == ".git" {
+		return filepath.Dir(commonDir)
+	}
+	return commonDir
 }
 
 type projectQueue struct {
@@ -41,10 +81,7 @@ func readProjectQueue(directory string, waiting []Task) (projectQueue, error) {
 
 	var arrivals []string
 	for _, task := range waiting {
-		project := task.Project
-		if project == "" {
-			project = projectDirectory(task.Cwd)
-		}
+		project := taskProject(task)
 		if len(queue.tasks[project]) == 0 {
 			arrivals = append(arrivals, project)
 		}
@@ -85,24 +122,4 @@ func (q *projectQueue) next() Task {
 		q.projects = append(q.projects, project)
 	}
 	return task
-}
-
-// admitTask requires both the slot lock and state.lock.
-func admitTask(directory, id string) ([]string, error) {
-	waiting, err := readWaiting(directory, "")
-	if err != nil {
-		return nil, err
-	}
-	queue, err := readProjectQueue(directory, waiting)
-	if err != nil {
-		return nil, err
-	}
-	if len(queue.projects) == 0 {
-		return nil, errors.New("no waiting tasks at admission")
-	}
-	project := queue.projects[0]
-	if queue.tasks[project][0].ID != id {
-		return nil, nil
-	}
-	return append(queue.projects[1:], project), nil
 }

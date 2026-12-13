@@ -1,7 +1,7 @@
 # Local process supervision
 
-Kiu currently implements one slot per OS user and host. No permanent daemon is
-needed. Each invocation starts a supervisor from the same executable:
+Kiu coordinates up to two jobs per OS user and host. Each invocation starts a
+supervisor from the same executable:
 
 ```text
 client (terminal process group)
@@ -14,15 +14,25 @@ worker (new process group; exec replaces it with the user's command)
 
 ## Admission protocol
 
-1. The supervisor registers its waiting task under `state.lock`, then opens the
-   stable `slot.lock` inode and attempts a nonblocking exclusive flock. Contenders retry every 50 ms, with cancellation support.
-2. With that lock held, it takes `state.lock` and checks `active.json`. A record for a different kernel
-   boot is obsolete. For the current boot, `kill(-pgid, 0)` must report ESRCH
-   before its reservation can be removed. Other errors fail closed.
+1. The supervisor registers the task under `state.lock`. Under that same lock
+   it checks both slot locks and reservations, picks the next eligible project,
+   and acquires the selected slot with a nonblocking flock. Contenders retry with
+   cancellation support. An owned slot lock without a live reservation delays
+   admission until startup or cleanup finishes.
+2. Each slot has a stable lock inode (`slot.lock` or `slot-2.lock`) and a
+   reservation (`active.json` or `active-2.json`). A record for a different
+   kernel boot is obsolete. For the current boot, `kill(-pgid, 0)` must report
+   ESRCH before its reservation can be removed. Other errors fail closed.
 3. It starts a same-binary worker in a new Unix process group. The worker cannot
    execute user code until its startup pipe delivers a commit byte. EOF means exit.
-4. It atomically replaces `active.json` with `{schema_version, pgid, boot_id, task}`.
-   The temporary file is synced before rename. The file contains no argv or env.
+   On Linux the supervisor places the worker in a transient systemd user scope
+   under the queue's CPU-limited slice and verifies the effective quota.
+   On macOS it starts a separate helper that pauses and resumes the job's group
+   on the queue's shared cycle. The helper survives a supervisor crash.
+4. It atomically replaces the selected slot’s reservation with `{schema_version, pgid, boot_id, task}`.
+   Records include the CPU budget. Linux also records the cgroup path so the
+   waiter can sample the active slice and place the second worker under it. The temporary file is
+   synced before rename. The file contains no argv or env.
 5. It commits startup by writing the gate byte. The worker closes the gate and
    calls exec with the original argument boundaries, working directory and env,
    adding `KIU_EXECUTION_CONTEXT=1` to detect nested invocations.
@@ -34,9 +44,7 @@ Metadata and lock transitions are serialized by the same flock. Metadata alone
 does not establish ownership; a reservation supplements the lock after a crash.
 Lock files are never deleted. State directories must be private and owned by the
 current user. Lock files must be private regular files; symlinks are rejected.
-Only local filesystems are in scope. A registered supervisor checks its eligibility
-under the metadata lock after obtaining the slot lock. If another project or task
-is due first, it releases the slot and retries. The supervisor persists the project
+Only local filesystems are in scope. The supervisor persists the project
 rotation when publishing the worker reservation.
 
 ## Failure windows
@@ -83,15 +91,15 @@ named `tasks/<id>.lock` until supervision ends; `tasks/<id>.json` contains its
 waiting/running metadata. Per-task ownership proves waiting liveness without
 relying on PID existence or start-time guesses. Task IDs are never reused.
 
-Admission still depends on `slot.lock` and the crash reservation. A supervisor
+Admission depends on the slot locks and crash reservations. A supervisor
 first registers as waiting, then acquires the slot. It publishes the named running
-record inside `active.json` and updates its task file under `state.lock`, before
+record inside its reservation file and updates its task file under `state.lock`, before
 opening the worker gate. The reservation's task data remains available after
 supervisor SIGKILL even when abandoned per-task files are pruned. A metadata write
 failure before gate commit cannot execute user code.
 
-Lock order is slot lock then coordination lock. Operations holding `state.lock`
-only **probe** slot/task ownership nonblockingly; they never wait for those locks.
+A slot owner can take `state.lock` for reservation publication and cleanup.
+Operations holding `state.lock` take slot/task locks only nonblockingly.
 Consequently status remains available while a command runs. Normal cleanup removes
 the reservation under coordination only after the group disappears. The supervisor
 then removes its task files under coordination. A dead registration's ownership

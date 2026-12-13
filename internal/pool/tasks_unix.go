@@ -118,7 +118,7 @@ func Register(ctx context.Context, directory, name, executable, cwd string, clie
 	if err := ValidateName(name); err != nil {
 		return nil, err
 	}
-	project := projectDirectory(cwd)
+	project := taskProject(Task{Cwd: cwd})
 	lock, err := lockState(ctx, directory)
 	if err != nil {
 		return nil, err
@@ -145,7 +145,7 @@ func Register(ctx context.Context, directory, name, executable, cwd string, clie
 		return nil, err
 	}
 	r := &Registration{directory: directory, owner: owner, Task: Task{
-		SchemaVersion: 1, DetailsAvailable: true, ID: id, State: "waiting", Name: name, Executable: filepath.Base(executable), Cwd: cwd, Project: project,
+		SchemaVersion: 1, DetailsAvailable: true, ID: id, State: "waiting", Name: name, Executable: filepath.Base(executable), Cwd: cwd, Project: project, AdaptiveScheduler: true,
 		ClientPID: clientPID, SupervisorPID: os.Getpid(), SubmittedAt: time.Now().UTC(),
 	}}
 	if err := atomicJSON(tasksDir, filepath.Join(tasksDir, id+".json"), r.Task); err != nil {
@@ -252,7 +252,7 @@ func validateTask(task Task) error {
 // ReadStatus takes one coordinated snapshot. Work may finish immediately after
 // it returns. Waiting tasks are listed in their current admission order.
 func ReadStatus(ctx context.Context, directory string) (Snapshot, error) {
-	result := Snapshot{SchemaVersion: 1, Capacity: 1, Running: []Task{}, Waiting: []Task{}}
+	result := Snapshot{SchemaVersion: 1, Capacity: 2, Adaptive: true, Running: []Task{}, Waiting: []Task{}}
 	var err error
 	result.Host, err = os.Hostname()
 	if err != nil {
@@ -263,39 +263,29 @@ func ReadStatus(ctx context.Context, directory string) (Snapshot, error) {
 		return result, err
 	}
 	defer lock.Close()
-	var active reservation
-	err = readJSON(filepath.Join(directory, "active.json"), &active)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	slots, err := readSlots(directory)
+	if err != nil {
 		return result, err
 	}
-	if err == nil {
-		if err := validateReservation(active); err != nil {
-			return result, err
-		}
-		boot, err := bootID()
-		if err != nil {
-			return result, err
-		}
-		alive := false
-		if boot == active.BootID {
-			alive, err = GroupAlive(active.PGID)
-		}
-		if err != nil {
-			return result, err
-		}
-		if alive {
-			if active.Task != nil {
-				result.Running = append(result.Running, *active.Task)
+	if usesCPUThrottle {
+		result.HostCPU = readCPUWindow(directory).usage(time.Now())
+	}
+	activeIDs := make(map[string]bool)
+	for _, slot := range slots {
+		result.SlotOccupied = result.SlotOccupied || slot.occupied()
+		if slot.live {
+			if slot.record.Budget != nil {
+				result.CPULimit = slot.record.Budget.Percent
+			}
+			if slot.record.Task != nil {
+				result.Running = append(result.Running, *slot.record.Task)
+				activeIDs[slot.record.Task.ID] = true
 			} else {
-				result.Running = append(result.Running, Task{SchemaVersion: 1, State: "running", Name: "Job details unavailable (older Kiu)", PGID: active.PGID})
+				result.Running = append(result.Running, Task{SchemaVersion: 1, State: "running", Name: "Job details unavailable (older Kiu)", PGID: slot.record.PGID})
 			}
 		}
 	}
-	activeID := ""
-	if len(result.Running) != 0 {
-		activeID = result.Running[0].ID
-	}
-	waiting, err := readWaiting(directory, activeID)
+	waiting, err := readWaiting(directory, activeIDs)
 	if err != nil {
 		return result, err
 	}
@@ -306,27 +296,12 @@ func ReadStatus(ctx context.Context, directory string) (Snapshot, error) {
 	for len(queue.projects) != 0 {
 		result.Waiting = append(result.Waiting, queue.next())
 	}
-	// A pre-metadata Kiu can own the lock without an active reservation yet.
-	result.SlotOccupied = len(result.Running) != 0
-	if len(result.Running) == 0 {
-		slot, err := openPrivateFile(filepath.Join(directory, "slot.lock"), syscall.O_CREAT|syscall.O_RDWR)
-		if err != nil {
-			return result, err
-		}
-		err = syscall.Flock(int(slot.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-		slot.Close()
-		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
-			result.SlotOccupied = true
-		} else if err != nil {
-			return result, err
-		}
-	}
 	result.RunningCount, result.WaitingCount = len(result.Running), len(result.Waiting)
 	return result, nil
 }
 
 // readWaiting requires state.lock.
-func readWaiting(directory, activeID string) ([]Task, error) {
+func readWaiting(directory string, activeIDs map[string]bool) ([]Task, error) {
 	var waiting []Task
 	tasksDir := filepath.Join(directory, "tasks")
 	if err := prepareDirectory(tasksDir); err != nil {
@@ -349,7 +324,7 @@ func readWaiting(directory, activeID string) ([]Task, error) {
 		}
 		// The reservation is authoritative if its second display-file write
 		// failed. Do not count the same ID as both running and waiting.
-		if activeID == id {
+		if activeIDs[id] {
 			continue
 		}
 		var task Task

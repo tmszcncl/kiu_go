@@ -47,6 +47,8 @@ func Internal(args []string) (bool, int) {
 		return true, supervise(args[3:], control, args[2])
 	case "worker":
 		return true, worker(args[2:], control)
+	case "cpu-throttle":
+		return true, runCPUThrottle(control, args[2:])
 	default:
 		return true, 2
 	}
@@ -195,7 +197,7 @@ func supervise(args []string, control *os.File, name string) (code int) {
 	reporter.name = pool.DisplayText(registration.Task.Name)
 	reporter.report("working", "Starting")
 	waited := false
-	lease, err := registration.AcquireLease(ctx, func() {
+	lease, err := registration.AcquireLimitedLease(ctx, func() {
 		waited = true
 		fmt.Fprintf(os.Stderr, "kiu: waiting for a slot — %s\n", reporter.name)
 		snapshot, err := pool.ReadStatus(ctx, directory)
@@ -256,7 +258,27 @@ func supervise(args []string, control *os.File, name string) (code int) {
 	}
 	_ = gateRead.Close()
 	pgid := cmd.Process.Pid
-	if err := lease.ReserveTask(pgid, registration); err != nil {
+	var throttle *cpuThrottle
+	var throttleDone <-chan error
+	stopThrottle := func() {
+		if throttle != nil {
+			throttle.stop()
+			throttle, throttleDone = nil, nil
+		}
+	}
+	defer stopThrottle()
+	err = lease.LimitWorker(pgid, registration.Task.ID)
+	if percent := lease.CPUThrottlePercent(); err == nil && percent > 0 && percent < 100 {
+		throttle, err = startCPUThrottle(executable, pgid, percent)
+		if err == nil {
+			throttleDone = throttle.done
+		}
+	}
+	if err == nil {
+		err = lease.ReserveTask(pgid, registration)
+	}
+	if err != nil {
+		stopThrottle()
 		_ = gateWrite.Close() // EOF: worker exits without executing the command.
 		_ = cmd.Wait()
 		// No commit byte was sent, so this worker could not execute user code
@@ -269,6 +291,7 @@ func supervise(args []string, control *os.File, name string) (code int) {
 	// The durable reservation is visible before any user code can execute.
 	select {
 	case s := <-events:
+		stopThrottle()
 		_ = gateWrite.Close()
 		_ = cmd.Wait()
 		if err := lease.Clear(); err != nil {
@@ -279,6 +302,7 @@ func supervise(args []string, control *os.File, name string) (code int) {
 	default:
 	}
 	if _, err := gateWrite.Write([]byte{1}); err != nil {
+		stopThrottle()
 		_ = gateWrite.Close()
 		waitErr := cmd.Wait()
 		if alive, checkErr := pool.GroupAlive(pgid); checkErr == nil && !alive {
@@ -308,6 +332,7 @@ func supervise(args []string, control *os.File, name string) (code int) {
 	var cancellation syscall.Signal
 	var deadline <-chan time.Time
 	var timer *time.Timer
+	var throttleErr error
 	defer func() {
 		if timer != nil {
 			timer.Stop()
@@ -316,6 +341,7 @@ func supervise(args []string, control *os.File, name string) (code int) {
 	for {
 		select {
 		case s := <-events:
+			stopThrottle()
 			if cancellation == 0 {
 				reporter.report("working", "Stopping")
 				cancellation = s
@@ -329,6 +355,12 @@ func supervise(args []string, control *os.File, name string) (code int) {
 		case <-deadline:
 			_ = syscall.Kill(-pgid, syscall.SIGKILL)
 			deadline = nil
+		case throttleErr = <-throttleDone:
+			throttle.control.Close()
+			throttle, throttleDone = nil, nil
+			if throttleErr != nil {
+				_ = syscall.Kill(-pgid, syscall.SIGKILL)
+			}
 		case childErr = <-done:
 			childDone = true
 			done = nil
@@ -336,6 +368,7 @@ func supervise(args []string, control *os.File, name string) (code int) {
 			// the same grace policy to them as for a cancelled client.
 			var exited *exec.ExitError
 			if cancellation == 0 && errors.As(childErr, &exited) {
+				stopThrottle()
 				if status, ok := exited.Sys().(syscall.WaitStatus); ok && status.Signaled() {
 					cancellation = status.Signal()
 					outcome = pool.OutcomeSignalled
@@ -355,8 +388,13 @@ func supervise(args []string, control *os.File, name string) (code int) {
 				return failure(os.Stderr, err)
 			} // Reservation remains fail-closed.
 			if !alive {
+				stopThrottle()
 				if err := lease.Clear(); err != nil {
 					return failure(os.Stderr, err)
+				}
+				if throttleErr != nil {
+					outcome = pool.OutcomeError
+					return failure(os.Stderr, fmt.Errorf("CPU throttle: %w", throttleErr))
 				}
 				if cancellation != 0 {
 					return 128 + int(cancellation)

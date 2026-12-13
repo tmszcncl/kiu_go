@@ -10,8 +10,9 @@ overloading a development machine.
 
 This is an early development version. It runs commands and preserves argument
 boundaries, working directory, environment, standard streams and normal exit codes.
-On macOS and Linux, one shared slot admits one command at a time across
-directories. Other invocations wait automatically. Waiting can be cancelled.
+On Linux and macOS, Kiu limits local jobs to a shared CPU budget and starts
+a second project when the CPU has room.
+Waiting can be cancelled.
 Nested invocations are rejected to avoid deadlock. Optional job names and
 `kiu status` / `kiu status --json` describe running and waiting jobs.
 
@@ -80,12 +81,36 @@ finishes. Both terminals must run as the same OS user on the same host, using
 the same state-directory environment (see [pool storage](#pool-storage)).
 
 In your Go application's directory, run tests with `kiu go test ./...`.
-For Kiu's own test harness, use the unwrapped commands in [Development](#development).
+Use the same queue for Kiu's own tests. See [Development](#development).
 
 Arguments after the executable belong to the child. Kiu does not interpret shell
 syntax; invoke a shell explicitly when needed. `run`, `config`, `status`, and
 `version` are reserved names. Use `kiu run -- status` to execute a program named
 `status`. Configuration commands are not implemented yet.
+
+### CPU budget and second slot
+
+Ordinary `kiu COMMAND` targets 75% of the available CPU capacity by default.
+For example, six available logical CPUs give the queue about 4.5 CPUs of time.
+The first job can use the whole budget. A second project can start when recent
+use leaves room, and both jobs then share the same limit. Linked Git worktrees
+share the same project.
+
+To tune the budget on one host, put a whole percentage from 1 to 100 in a
+private mode-0600 file named `cpu-limit` in the [pool state directory](#pool-storage).
+The new value takes effect after the active queue drains.
+
+- On Linux, a shared cgroup enforces the limit. Kiu uses the caller's available
+  logical CPUs and any tighter inherited cgroup quota. This requires the
+  systemd user manager, `busctl` and the cgroup v2 CPU controller.
+- On macOS, Kiu enforces the approximate limit by briefly pausing both job
+  groups at the same time. This can delay even lightly threaded jobs. Second-slot
+  admission uses host CPU measurements and requires a native cgo build.
+
+Work started by another daemon such as Docker runs under that daemon's resource
+policy.
+
+Let jobs from older Kiu binaries finish before upgrading all submitters.
 
 ### Job names and queue status
 
@@ -195,8 +220,8 @@ updated project instructions.
   work belonging to that job, following the project's cleanup instructions.
 - Use `kiu status --json` for current running/waiting jobs. Treat it as a
   snapshot; do not invent queue positions, ETAs or missing job details.
-  Kiu currently has one shared slot. Configuration, `--no-wait` and
-  `--wait-timeout` are not implemented; do not invent these options.
+  Up to two jobs in different projects can share the queue when CPU allows.
+  `--no-wait` and `--wait-timeout` are not implemented.
 ```
 
 This is an advisory project policy, not automatic enforcement. It intentionally
@@ -447,8 +472,8 @@ nightly). CMake needs an already configured build directory and registered tests
 select the project's configuration explicitly (`cmake --build build --config Release`
 and `ctest --test-dir build -C Release --output-on-failure`).
 
-A slot covers the foreground job and its managed process group, not a CPU/GPU
-allocation. Persistent build servers, detached workers and services are subject
+A slot covers the foreground job and its managed process group. On Linux, all
+local jobs in the queue share the CPU budget. Persistent build servers, detached workers and services are subject
 to the same [execution boundaries](docs/behavior.md#boundaries) as other commands.
 
 ### Other finite, resource-intensive tasks
@@ -535,8 +560,8 @@ Kiu's test harness starts real subprocesses in isolated temporary pools and rese
 inherited execution markers in those fixtures. It does not use your live job pool.
 
 ```sh
-go test ./...
-go test -race ./... -timeout 120s
+kiu go test ./...
+kiu go test -race ./... -timeout 120s
 go vet ./...
 ```
 
@@ -567,5 +592,5 @@ Metadata includes the name, executable basename, directory, process IDs and
 timestamps. Command arguments and environment are not persisted. Completed
 records are removed; abandoned ownership records are pruned under coordination.
 Kiu rotates between queued projects and runs each project’s jobs in submission
-order. The nearest Git checkout root identifies the project. Outside Git, the
-working directory identifies it.
+order. Git checkouts identify projects, with linked worktrees sharing their
+main checkout’s project. Outside Git, the working directory identifies it.

@@ -28,7 +28,7 @@ func StateDir() (string, error) {
 	return filepath.Join(home, ".local", "state", "kiu"), nil
 }
 
-// Acquire holds the single shared slot until the returned function is called.
+// Acquire holds a shared slot until the returned function is called.
 // Lock files must never be deleted: replacing their inode creates separate pools.
 func Acquire(ctx context.Context, directory string, waiting func()) (func(), error) {
 	lease, err := AcquireLease(ctx, directory, waiting)
@@ -42,14 +42,17 @@ func Acquire(ctx context.Context, directory string, waiting func()) (func(), err
 type Lease struct {
 	file      *os.File
 	directory string
+	slot      slotPaths
 	rotation  []string
+	budget    *cpuBudget
 }
 
 type reservation struct {
-	SchemaVersion int    `json:"schema_version"`
-	PGID          int    `json:"pgid"`
-	BootID        string `json:"boot_id"`
-	Task          *Task  `json:"task,omitempty"`
+	SchemaVersion int        `json:"schema_version"`
+	PGID          int        `json:"pgid"`
+	BootID        string     `json:"boot_id"`
+	Task          *Task      `json:"task,omitempty"`
+	Budget        *cpuBudget `json:"cpu_budget,omitempty"`
 }
 
 func (l *Lease) Close() { _ = l.file.Close() }
@@ -64,7 +67,7 @@ func (l *Lease) Clear() error {
 		return err
 	}
 	defer lock.Close()
-	err = os.Remove(filepath.Join(l.directory, "active.json"))
+	err = os.Remove(filepath.Join(l.directory, l.slot.reservation))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -76,6 +79,21 @@ func (l *Lease) Reserve(pgid int) error { return l.reserve(pgid, nil) }
 
 func (l *Lease) ReserveTask(pgid int, registration *Registration) error {
 	return l.reserve(pgid, registration)
+}
+
+// LimitWorker places the gated worker in the queue's CPU budget before it can
+// execute user code. The resulting limit is published with the reservation.
+func (l *Lease) LimitWorker(pgid int, taskID string) error {
+	budget, err := limitWorker(l.directory, pgid, taskID, l.budget)
+	l.budget = budget
+	return err
+}
+
+func (l *Lease) CPUThrottlePercent() int {
+	if usesCPUThrottle && l.budget != nil {
+		return l.budget.Percent
+	}
+	return 0
 }
 
 func (l *Lease) reserve(pgid int, registration *Registration) error {
@@ -93,7 +111,7 @@ func (l *Lease) reserve(pgid int, registration *Registration) error {
 	if err != nil {
 		return fmt.Errorf("read boot identity: %w", err)
 	}
-	record := reservation{SchemaVersion: 1, PGID: pgid, BootID: boot}
+	record := reservation{SchemaVersion: 1, PGID: pgid, BootID: boot, Budget: l.budget}
 	if registration != nil {
 		task := registration.Task
 		now := time.Now().UTC()
@@ -110,7 +128,7 @@ func (l *Lease) reserve(pgid int, registration *Registration) error {
 	}
 	// If updating the display record fails after publishing the reservation,
 	// the gated worker still cannot start, and capacity remains fail-closed.
-	if err := atomicJSON(l.directory, filepath.Join(l.directory, "active.json"), record); err != nil {
+	if err := atomicJSON(l.directory, filepath.Join(l.directory, l.slot.reservation), record); err != nil {
 		return err
 	}
 	if registration != nil {
@@ -126,6 +144,9 @@ func validateReservation(record reservation) error {
 	if record.SchemaVersion != 1 || record.PGID <= 1 || record.BootID == "" {
 		return errors.New("invalid active reservation; refusing unsafe admission")
 	}
+	if record.Budget != nil && !record.Budget.valid() {
+		return errors.New("invalid CPU budget")
+	}
 	if record.Task != nil {
 		if err := validateTask(*record.Task); err != nil {
 			return err
@@ -137,102 +158,34 @@ func validateReservation(record reservation) error {
 	return nil
 }
 
-func reservationAlive(directory string) (bool, error) {
-	var record reservation
-	err := readJSON(filepath.Join(directory, "active.json"), &record)
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	}
-	if err != nil {
-		return true, err
-	}
-	if err := validateReservation(record); err != nil {
-		return true, err
-	}
-	boot, err := bootID()
-	if err != nil {
-		return true, err
-	}
-	alive := false
-	if record.BootID == boot {
-		alive, err = GroupAlive(record.PGID)
-	}
-	if err != nil || alive {
-		return alive, err
-	}
-	if err := os.Remove(filepath.Join(directory, "active.json")); err != nil {
-		return true, err
-	}
-	return false, nil
-}
-
 func AcquireLease(ctx context.Context, directory string, waiting func()) (*Lease, error) {
-	return acquireLease(ctx, directory, "", waiting)
+	return acquireLease(ctx, directory, "", false, waiting)
 }
 
 func (r *Registration) AcquireLease(ctx context.Context, waiting func()) (*Lease, error) {
-	return acquireLease(ctx, r.directory, r.Task.ID, waiting)
+	return acquireLease(ctx, r.directory, r.Task.ID, false, waiting)
 }
 
-func acquireLease(ctx context.Context, directory, taskID string, waiting func()) (*Lease, error) {
-	if err := prepareDirectory(directory); err != nil {
-		return nil, err
-	}
-	file, err := openPrivateFile(filepath.Join(directory, "slot.lock"), syscall.O_CREAT|syscall.O_RDWR)
-	if err != nil {
-		return nil, err
-	}
+func (r *Registration) AcquireLimitedLease(ctx context.Context, waiting func()) (*Lease, error) {
+	return acquireLease(ctx, r.directory, r.Task.ID, true, waiting)
+}
 
+func acquireLease(ctx context.Context, directory, taskID string, limited bool, waiting func()) (*Lease, error) {
 	announced := false
 	for {
-		if err := ctx.Err(); err != nil {
-			file.Close()
-			return nil, err
-		}
-		err = syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-		if err == nil {
-			stateLock, checkErr := lockState(ctx, directory)
-			if checkErr != nil {
-				file.Close()
-				return nil, checkErr
-			}
-			alive, checkErr := reservationAlive(directory)
-			var rotation []string
-			if checkErr != nil {
-				checkErr = fmt.Errorf("check %s: %w", filepath.Join(directory, "active.json"), checkErr)
-			} else if !alive && taskID != "" {
-				rotation, checkErr = admitTask(directory, taskID)
-			}
-			stateLock.Close()
-			if checkErr != nil {
-				file.Close()
-				return nil, checkErr
-			}
-			if !alive && (taskID == "" || len(rotation) != 0) {
-				if err := ctx.Err(); err != nil {
-					file.Close()
-					return nil, err
-				}
-				return &Lease{file: file, directory: directory, rotation: rotation}, nil
-			}
-			if err := syscall.Flock(int(file.Fd()), syscall.LOCK_UN); err != nil {
-				file.Close()
-				return nil, err
-			}
-			err = syscall.EWOULDBLOCK
-		}
-		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) && !errors.Is(err, syscall.EINTR) {
-			file.Close()
-			return nil, fmt.Errorf("lock slot: %w", err)
+		lease, err := tryAcquire(ctx, directory, taskID, limited)
+		if lease != nil || err != nil {
+			return lease, err
 		}
 		if !announced && waiting != nil {
 			waiting()
 			announced = true
 		}
-		timer := time.NewTimer(50 * time.Millisecond)
+		timer := time.NewTimer(100 * time.Millisecond)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
+			return nil, ctx.Err()
 		case <-timer.C:
 		}
 	}

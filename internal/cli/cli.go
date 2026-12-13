@@ -143,6 +143,14 @@ func writeQueueSummary(output io.Writer, snapshot pool.Snapshot) int {
 		fmt.Fprintf(output, "Waiting: %d\n", snapshot.WaitingCount)
 		rows++
 	}
+	if snapshot.CPULimit > 0 {
+		fmt.Fprintf(output, "Queue CPU limit: %d%%\n", snapshot.CPULimit)
+		rows++
+	}
+	if snapshot.HostCPU != nil && snapshot.WaitingCount > 0 {
+		fmt.Fprintf(output, "Host CPU: %.0f%%\n", *snapshot.HostCPU)
+		rows++
+	}
 	return rows
 }
 

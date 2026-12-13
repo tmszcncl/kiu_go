@@ -109,7 +109,7 @@ func runLiveStatus(input, output *os.File, original syscall.Termios) (err error)
 
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
-	var dockerCPU dockerCPUMonitor
+	dockerCPU := make(map[string]*dockerCPUMonitor)
 	var offset int
 	for ctx.Err() == nil {
 		readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -123,19 +123,31 @@ func runLiveStatus(input, output *os.File, original syscall.Termios) (err error)
 			frame = "\n" + pool.DisplayText(readErr.Error()) + "\n"
 		} else {
 			cpuByGroup := make(map[int]float64)
-			if len(snapshot.Running) > 0 {
-				task := snapshot.Running[0]
-				switch {
-				case task.Executable == "docker":
-					if cpu, ok := dockerCPU.sample(ctx, task); ok {
-						cpuByGroup[task.PGID] = cpu
-					}
-				case task.PGID > 0:
+			for _, task := range snapshot.Running {
+				if task.Executable != "docker" && task.PGID > 0 {
 					cpuCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 					cpuByGroup = readProcessCPU(cpuCtx)
 					cancel()
+					break
 				}
 			}
+			activeDocker := make(map[string]*dockerCPUMonitor)
+			for _, task := range snapshot.Running {
+				if task.Executable != "docker" {
+					continue
+				}
+				monitor := dockerCPU[task.ID]
+				if monitor == nil {
+					monitor = &dockerCPUMonitor{}
+				}
+				activeDocker[task.ID] = monitor
+				if cpu, ok := monitor.sample(ctx, task); ok {
+					cpuByGroup[task.PGID] = cpu
+				} else {
+					delete(cpuByGroup, task.PGID)
+				}
+			}
+			dockerCPU = activeDocker
 			results, historyErr := pool.ReadHistory(directory)
 			frame, offset = formatLiveStatus(snapshot, cpuByGroup, results, historyErr, terminalRows(output.Fd()), offset)
 		}
