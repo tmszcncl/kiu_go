@@ -55,6 +55,7 @@ type Snapshot struct {
 	Adaptive      bool     `json:"adaptive,omitempty"`
 	HostCPU       *float64 `json:"host_cpu,omitempty"`
 	CPULimit      int      `json:"cpu_limit_percent,omitempty"`
+	CPULimitCPUs  float64  `json:"cpu_limit_cpus,omitempty"`
 	SlotOccupied  bool     `json:"slot_occupied"`
 	RunningCount  int      `json:"running_count"`
 	WaitingCount  int      `json:"waiting_count"`

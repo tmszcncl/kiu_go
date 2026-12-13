@@ -157,6 +157,7 @@ Top-level fields:
 | `adaptive` | Present and true when the adaptive slot is enabled. |
 | `host_cpu` | Recent measured host CPU utilization in percent, when available. |
 | `cpu_limit_percent` | Queue CPU budget as a percentage of effective capacity, present while a limited job runs. |
+| `cpu_limit_cpus` | The same budget in logical CPUs, where 1 CPU equals 100% in the live CPU column. |
 | `slot_occupied` | A live group reservation or an owned slot lock was observed. |
 | `running_count`, `waiting_count` | Lengths of the corresponding arrays. |
 | `running`, `waiting` | Task arrays; empty arrays are `[]`, never `null`. |

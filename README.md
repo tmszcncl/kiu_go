@@ -149,10 +149,23 @@ appear below the queue, newest first. The number visible depends on the terminal
 height and the space used by the queue. Use the arrow keys or `j` / `k` to
 scroll through the last 100 results. Press `q` or `Ctrl+C` to close the view.
 Jobs keep running when you close it.
+
+On a host with 32 available logical CPUs and the default 75% budget, the
+queue summary can look like this:
+
+```text
+Running:    1/2
+Waiting:    1
+CPU Limit:  2400% (75% of CPU capacity)
+```
+
+The queue limit and the live table's CPU column use the same scale. In this
+example a job showing 800% uses the equivalent of eight logical CPUs, and the
+shared limit is 24.
+
 The live table shows CPU for the running job by summing the OS-reported usage
-of its process group. One fully used logical CPU is 100%. Waiting jobs have a
-blank CPU cell. macOS reports recent usage and Linux reports a lifetime average
-per process.
+of its process group. Waiting jobs have a blank CPU cell. macOS reports recent
+usage and Linux reports a lifetime average per process.
 For `docker compose exec [-T] SERVICE COMMAND`, Kiu looks up the service by
 the job's working directory in the Docker context available to the viewer. If
 exactly one running container matches, the cell shows that container's total CPU.

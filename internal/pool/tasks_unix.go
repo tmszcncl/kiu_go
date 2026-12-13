@@ -276,6 +276,7 @@ func ReadStatus(ctx context.Context, directory string) (Snapshot, error) {
 		if slot.live {
 			if slot.record.Budget != nil {
 				result.CPULimit = slot.record.Budget.Percent
+				result.CPULimitCPUs = slot.record.Budget.CPUs
 			}
 			if slot.record.Task != nil {
 				result.Running = append(result.Running, *slot.record.Task)

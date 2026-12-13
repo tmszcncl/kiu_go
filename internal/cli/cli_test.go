@@ -329,8 +329,8 @@ func TestStatusUsesSingleTable(t *testing.T) {
 			}
 			if strings.Contains(got, "(none)") || strings.Contains(got, "Capacity:") ||
 				strings.Contains(got, "Running:") != tc.running || strings.Contains(got, "Waiting:") != tc.waiting ||
-				(tc.running && !strings.Contains(got, "Running: 1/3\n")) ||
-				(tc.waiting && !strings.Contains(got, "Waiting: 1\n")) {
+				(tc.running && !strings.Contains(got, "Running:    1/3\n")) ||
+				(tc.waiting && !strings.Contains(got, "Waiting:    1\n")) {
 				t.Fatalf("incorrect summary: %s", got)
 			}
 		})
@@ -375,6 +375,17 @@ func TestStatusIdlePresentation(t *testing.T) {
 	occupied := formatStatus(pool.Snapshot{Host: "workstation", Capacity: 1, SlotOccupied: true})
 	if strings.Contains(occupied, "Queue is empty") || !strings.Contains(occupied, "Job active; details unavailable.") {
 		t.Fatalf("occupied slot must not look idle: %s", occupied)
+	}
+}
+
+func TestQueueCPULimitMatchesTaskCPUScale(t *testing.T) {
+	got := formatStatusTable(pool.Snapshot{
+		Host: "workstation", Capacity: 2, CPULimit: 75, CPULimitCPUs: 4.5,
+		RunningCount: 1, WaitingCount: 1, Running: []pool.Task{{ID: "12345678", Name: "Build", PGID: 123}},
+	}, map[int]float64{123: 100})
+	if !strings.Contains(got, "Running:    1/2\nWaiting:    1\nCPU Limit:  450% (75% of CPU capacity)\n") ||
+		!strings.Contains(got, "100%") {
+		t.Fatalf("unexpected CPU display: %s", got)
 	}
 }
 
